@@ -314,7 +314,7 @@ kubectl logs -l jobset.sigs.k8s.io/jobset-name=megatron-p7-rubin --tail=-1 --pre
 
 Check these lines:
 
-- The NCCL lines show the AWS OFI NCCL plugin loaded with the `efa` provider and channels between pods `via NET/Libfabric`. `Using network Socket` and `via NET/Socket` between the pods mean that NCCL fell back to TCP; check the EFA device count of the pods and the EFA security group.
+- The NCCL lines show `Selected provider is efa`, transport protocol `RDMA`, a NIC count equal to `EFA_PER_NODE`, and channels between pods `via NET/Libfabric/.../GDRDMA`. `Selected provider is tcp`, `Using network Socket` or `via NET/Socket` mean that NCCL fell back to TCP: check the EFA device count of the pods and that the EFA security group allows all traffic to and from itself. `NET/Libfabric` without `GDRDMA` means that GPUDirect RDMA is not active.
 - Megatron-LM logs `> initialized tensor model parallel with size 8`.
 - The last pod logs one line per iteration, for iterations 1 to 50, with `lm loss`, `number of skipped iterations` and `number of nan iterations`.
 
