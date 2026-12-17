@@ -1,0 +1,131 @@
+# Kubeflow Trainer TrainJob that pretrains a GPT model with Megatron-LM on P7-Rubin
+# (p7-rubin.48xlarge). One pod per instance, 8 Rubin GPUs per pod. The GPUs of one instance
+# talk over NVLink, and the instances talk over EFA.
+# Render with envsubst after exporting the variables that the README lists.
+---
+apiVersion: trainer.kubeflow.org/v1alpha1
+kind: TrainingRuntime
+metadata:
+  name: megatron-p7-rubin
+spec:
+  mlPolicy:
+    numNodes: 1
+    torch: {}
+  template:
+    spec:
+      replicatedJobs:
+        - name: node
+          template:
+            metadata:
+              labels:
+                trainer.kubeflow.org/trainjob-ancestor-step: trainer
+            spec:
+              backoffLimit: 0
+              template:
+                spec:
+                  restartPolicy: Never
+                  affinity:
+                    nodeAffinity:
+                      requiredDuringSchedulingIgnoredDuringExecution:
+                        nodeSelectorTerms:
+                          - matchExpressions:
+                              - key: node.kubernetes.io/instance-type
+                                operator: In
+                                values:
+                                  - p7-rubin.48xlarge
+                    podAntiAffinity:
+                      requiredDuringSchedulingIgnoredDuringExecution:
+                        - labelSelector:
+                            matchLabels:
+                              jobset.sigs.k8s.io/jobset-name: megatron-p7-rubin
+                          topologyKey: kubernetes.io/hostname
+                  containers:
+                    - name: node
+                      image: ${REPO_URI}
+                      workingDir: /workspace/Megatron-LM
+                      env:
+                        - name: FI_PROVIDER
+                          value: efa
+                        - name: FI_EFA_USE_DEVICE_RDMA
+                          value: "1"
+                        - name: FI_EFA_FORK_SAFE
+                          value: "1"
+                        - name: NCCL_DEBUG
+                          value: INFO
+                        - name: NCCL_SOCKET_IFNAME
+                          value: "^docker,lo,veth"
+                        - name: CUDA_DEVICE_MAX_CONNECTIONS
+                          value: "1"
+                        - name: TORCH_NCCL_ASYNC_ERROR_HANDLING
+                          value: "1"
+                        - name: PYTORCH_CUDA_ALLOC_CONF
+                          value: expandable_segments:True
+                      resources:
+                        requests:
+                          nvidia.com/gpu: 8
+                          vpc.amazonaws.com/efa: ${EFA_PER_NODE}
+                          hugepages-2Mi: 5120Mi
+                          memory: 32000Mi
+                        limits:
+                          nvidia.com/gpu: 8
+                          vpc.amazonaws.com/efa: ${EFA_PER_NODE}
+                          hugepages-2Mi: 5120Mi
+                          memory: 32000Mi
+                      volumeMounts:
+                        - name: shmem
+                          mountPath: /dev/shm
+                        - name: fsx-pv
+                          mountPath: /fsx
+                  volumes:
+                    - name: shmem
+                      emptyDir:
+                        medium: Memory
+                    - name: fsx-pv
+                      persistentVolumeClaim:
+                        claimName: ${FSX_PVC_NAME}
+---
+apiVersion: trainer.kubeflow.org/v1alpha1
+kind: TrainJob
+metadata:
+  name: megatron-p7-rubin
+spec:
+  runtimeRef:
+    apiGroup: trainer.kubeflow.org
+    kind: TrainingRuntime
+    name: megatron-p7-rubin
+  trainer:
+    numNodes: ${NUM_NODES}
+    numProcPerNode: 8
+    command:
+      - bash
+      - -c
+      - |
+        python3 -m torch.distributed.run /workspace/Megatron-LM/pretrain_gpt.py \
+          --tensor-model-parallel-size=${TENSOR_PARALLEL} \
+          --pipeline-model-parallel-size=${PIPELINE_PARALLEL} \
+          --num-layers=${NUM_LAYERS} \
+          --hidden-size=${HIDDEN_SIZE} \
+          --num-attention-heads=${NUM_ATTENTION_HEADS} \
+          --seq-length=${SEQ_LENGTH} \
+          --max-position-embeddings=${MAX_POSITION_EMBEDDINGS} \
+          --micro-batch-size=${MICRO_BATCH_SIZE} \
+          --global-batch-size=${GLOBAL_BATCH_SIZE} \
+          --train-iters=50 \
+          --lr-decay-iters=45 \
+          --lr-warmup-iters=2 \
+          --lr=6.0e-5 \
+          --min-lr=6.0e-6 \
+          --lr-decay-style=cosine \
+          --log-interval=1 \
+          --eval-iters=0 \
+          --eval-interval=1000 \
+          --data-path=/fsx/gpt2/my-gpt2_text_document \
+          --vocab-file=/fsx/gpt2/gpt2-vocab.json \
+          --merge-file=/fsx/gpt2/gpt2-merges.txt \
+          --split=100,0,0 \
+          --clip-grad=1.0 \
+          --weight-decay=0.1 \
+          --adam-beta1=0.9 \
+          --adam-beta2=0.95 \
+          --init-method-std=0.006 \
+          --bf16

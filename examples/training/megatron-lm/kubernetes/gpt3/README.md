@@ -29,6 +29,7 @@ You can refer to the following table to find the correct values for your instanc
 | p5e.48xlarge  | 8    | 32
 | p5en.48xlarge | 8    | 16
 | p6-b200.48xlarge | 8 | 8
+| p7-rubin.48xlarge | 8 | 18 (16 on nodes that expose only the 16 EFA devices closest to the GPUs)
 
 ### 2. Data Preprocessing
 
@@ -234,6 +235,96 @@ An abbreviated sample log is shown below:
    ```bash
    kubectl delete -f ./pytorchjob.yaml
    ```
+
+## P7-Rubin with Kubeflow Trainer
+
+This section takes the place of sections 1 to 3 on P7-Rubin. It runs the GPT pretraining of section 3 with a smaller model on `p7-rubin.48xlarge` instances, where the 8 GPUs of one instance talk over NVLink and the instances talk over EFA. Like the P7-VeraRubin section below, it uses [Kubeflow Trainer](https://github.com/kubeflow/trainer) `v2.4.0`. Unlike that section, it needs no ComputeDomain, and every pod requests EFA devices.
+
+### What you need
+
+- `p7-rubin.48xlarge` instances, which the [P7 product page](https://aws.amazon.com/ec2/instance-types/p7/) describes: 8 Rubin GPUs in one NVLink domain, Intel Xeon 6 CPUs (x86_64), and 6,400 Gbps of EFA RDMA bandwidth per instance. P7-Rubin is offered through Capacity Blocks for ML.
+- Nodes that meet [Software requirements for P7 instances](https://docs.aws.amazon.com/dlami/latest/devguide/p7-support-dlami.html): NVIDIA driver R620 or later, Linux kernel 6.12 or later, and the EFA kernel driver from EFA installer 1.52.0 or later. The image built below carries CUDA 13.5, the EFA user-space libraries and the AWS OFI NCCL plugin, so the node provides only the drivers.
+- The NVIDIA device plugin and the EFA device plugin, so that nodes advertise `nvidia.com/gpu` and `vpc.amazonaws.com/efa`. Check the EFA count of a node with `kubectl get node <name> -o jsonpath='{.status.allocatable.vpc\.amazonaws\.com/efa}'`, and set `EFA_PER_NODE` to that value (18 when all network cards are EFA, 16 when the node exposes only the 16 EFA devices closest to the GPUs). [micro-benchmarks/nccl-tests/kubernetes/nccl-tests-p7-rubin.yaml](../../../../../micro-benchmarks/nccl-tests/kubernetes/nccl-tests-p7-rubin.yaml) checks EFA between two instances before you train.
+- An FSx for Lustre file system with a PersistentVolumeClaim, as in [../README.md](../README.md). The manifests mount it at `/fsx`.
+- Kubeflow Trainer `v2.4.0`, installed and checked with the commands below. A cluster that already has it skips this step.
+
+```bash
+kubectl apply --server-side -k "https://github.com/kubeflow/trainer.git/manifests/overlays/manager?ref=v2.4.0"
+kubectl wait --for=condition=Available --timeout=300s -n kubeflow-system deployment/kubeflow-trainer-controller-manager deployment/jobset-controller-manager
+```
+
+The commands of the following subsections run in the namespace that holds the volume claim, because the manifests name no namespace.
+
+### Build the image
+
+`aws-megatron-lm-p7-rubin.Dockerfile` follows `aws-megatron-lm.Dockerfile`: it starts from the NGC PyTorch container 26.11, the first release with general availability support for the Rubin architecture ([release notes](https://docs.nvidia.com/deeplearning/frameworks/pytorch-release-notes/rel-26-11.html)), and adds GDRCopy, EFA installer `1.52.1` (which bundles AWS OFI NCCL plugin `1.23.1`) and Megatron-LM `core_v0.20.1`. The build fails if the installed plugin is not version `1.23.1`.
+
+Build and push the image from `examples/training/megatron-lm`. `REGISTRY`, the `aws-megatron-lm` repository and the registry login are those of section 2 of [../README.md](../README.md).
+
+```bash
+export REPO_URI=${REGISTRY}/aws-megatron-lm:p7-rubin
+docker buildx build --platform linux/amd64 -f aws-megatron-lm-p7-rubin.Dockerfile -t ${REPO_URI} --push .
+```
+
+### Prepare the data
+
+Run the following commands in this directory (`kubernetes/gpt3`) in the shell where you set `REPO_URI`. Set `FSX_PVC_NAME` to the name of your volume claim.
+
+```bash
+export FSX_PVC_NAME=fsx-claim
+envsubst < manifests/data-job-p7-rubin.yaml-template > manifests/data-job-p7-rubin.yaml
+kubectl apply -f manifests/data-job-p7-rubin.yaml
+kubectl wait --for=condition=complete --timeout=1800s job/data-job-p7-rubin
+kubectl logs job/data-job-p7-rubin
+```
+
+The Job downloads the OSCAR sample and the GPT-2 vocabulary and merge files into `/fsx/gpt2` and tokenizes the sample. It requests one GPU because importing Megatron-LM loads the CUDA driver library.
+
+### Run the training
+
+```bash
+export NUM_NODES=2
+export EFA_PER_NODE=18
+export TENSOR_PARALLEL=8
+export PIPELINE_PARALLEL=1
+export NUM_LAYERS=24
+export HIDDEN_SIZE=2304
+export NUM_ATTENTION_HEADS=24
+export SEQ_LENGTH=2048
+export MAX_POSITION_EMBEDDINGS=2048
+export MICRO_BATCH_SIZE=1
+export GLOBAL_BATCH_SIZE=16
+envsubst < manifests/trainjob-p7-rubin.yaml-template > manifests/trainjob-p7-rubin.yaml
+kubectl apply -f manifests/trainjob-p7-rubin.yaml
+```
+
+These values train the 1.7B model of the table in section 4 on two instances. Tensor parallelism 8 keeps every layer inside one instance on NVLink, and the data-parallel gradient all-reduce between the two instances goes over EFA. For larger runs raise `NUM_NODES` (for example 4 instances for 32 GPUs or 16 instances for 128 GPUs), pick a larger model from the table, and set `GLOBAL_BATCH_SIZE` to a multiple of the data-parallel size.
+
+The rendered file holds two objects. The TrainingRuntime `megatron-p7-rubin` holds the pod template: the image, 8 GPUs, `EFA_PER_NODE` EFA devices, 2 MiB huge pages for libfabric, the FSx volume at `/fsx`, a memory-backed `/dev/shm`, and an anti-affinity rule that puts one pod on each instance. The TrainJob `megatron-p7-rubin` runs `NUM_NODES` pods from that runtime. Kubeflow Trainer gives each pod the rendezvous variables that `python3 -m torch.distributed.run` reads, so the command passes no rendezvous flags. The training arguments are those of the P7-VeraRubin TrainJob.
+
+The runtime sets `FI_PROVIDER=efa`, `FI_EFA_USE_DEVICE_RDMA=1` and `FI_EFA_FORK_SAFE=1` as `manifests/pytorchjob.yaml-template` does, and `NCCL_DEBUG=INFO` for the log lines of the check below.
+
+### Check the log
+
+```bash
+kubectl get pods -l jobset.sigs.k8s.io/jobset-name=megatron-p7-rubin -o wide
+kubectl get trainjob megatron-p7-rubin
+kubectl logs -l jobset.sigs.k8s.io/jobset-name=megatron-p7-rubin --tail=-1 --prefix
+```
+
+Check these lines:
+
+- The NCCL lines show the AWS OFI NCCL plugin loaded with the `efa` provider and channels between pods `via NET/Libfabric`. `Using network Socket` and `via NET/Socket` between the pods mean that NCCL fell back to TCP; check the EFA device count of the pods and the EFA security group.
+- Megatron-LM logs `> initialized tensor model parallel with size 8`.
+- The last pod logs one line per iteration, for iterations 1 to 50, with `lm loss`, `number of skipped iterations` and `number of nan iterations`.
+
+### Stop and delete
+
+```bash
+kubectl delete trainjob megatron-p7-rubin
+kubectl delete trainingruntime megatron-p7-rubin
+kubectl delete job data-job-p7-rubin
+```
 
 ## P7-VeraRubin with Kubeflow Trainer
 
